@@ -48,6 +48,12 @@
             <artifactId>emr</artifactId>
         </dependency>
 
+        <!-- AWS S3 SDK (for uploading JAR) -->
+        <dependency>
+            <groupId>software.amazon.awssdk</groupId>
+            <artifactId>s3</artifactId>
+        </dependency>
+
         <!-- Hadoop client: brings in Configuration, Job, Text, etc. -->
         <dependency>
             <groupId>org.apache.hadoop</groupId>

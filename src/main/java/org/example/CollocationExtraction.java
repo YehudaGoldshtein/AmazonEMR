@@ -429,59 +429,111 @@ public class CollocationExtraction {
 
     // === EMR Job Flow ===
     public static void runEmrJob(String bucket, String language) throws Exception {
-        System.out.println("Launching EMR job flow...");
+        System.out.println("=== Launching EMR Collocation Extraction ===");
+        System.out.println("Bucket: " + bucket);
+        System.out.println("Language: " + language);
 
-        EmrClient emr = EmrClient.create();
+        // Determine input paths based on language
+        String unigramInput, bigramInput;
+        if ("he".equals(language)) {
+            unigramInput = "s3://datasets.elasticmapreduce/ngrams/books/20090715/heb-all/1gram/";
+            bigramInput = "s3://datasets.elasticmapreduce/ngrams/books/20090715/heb-all/2gram/";
+        } else {
+            // Default to English (smaller eng-gb-all dataset)
+            unigramInput = "s3://datasets.elasticmapreduce/ngrams/books/20090715/eng-gb-all/1gram/";
+            bigramInput = "s3://datasets.elasticmapreduce/ngrams/books/20090715/eng-gb-all/2gram/";
+        }
 
-        // Define all 6 steps
-        StepConfig step1 = createStep("Step1-UnigramCount", bucket,
-            "org.example.CollocationExtraction",
-            "step1", "s3://" + bucket + "/input/1gram", "s3://" + bucket + "/output/step1", language);
+        String outputPath = "s3://" + bucket + "/output";
+        String jarPath = "s3://" + bucket + "/jars/AmazonEMR-1.0-SNAPSHOT.jar";
+        String logPath = "s3://" + bucket + "/logs/";
 
-        StepConfig step2 = createStep("Step2-BigramCount", bucket,
-            "org.example.CollocationExtraction",
-            "step2", "s3://" + bucket + "/input/2gram", "s3://" + bucket + "/output/step2", language);
+        System.out.println("Unigram input: " + unigramInput);
+        System.out.println("Bigram input: " + bigramInput);
+        System.out.println("Output: " + outputPath);
+        System.out.println("JAR: " + jarPath);
 
-        // For a real EMR job, you'd need separate main classes for each step
-        // or pass step identifiers. This is simplified.
+        // First, upload JAR to S3
+        System.out.println("\nUploading JAR to S3...");
+        uploadJarToS3(bucket);
 
-        JobFlowInstancesConfig instances = JobFlowInstancesConfig.builder()
-                .instanceCount(3)
-                .masterInstanceType("m4.large")
-                .slaveInstanceType("m4.large")
-                .hadoopVersion("2.6.0")
-                .ec2KeyName("your-key")
-                .keepJobFlowAliveWhenNoSteps(false)
-                .placement(PlacementType.builder().availabilityZone("us-east-1a").build())
+        EmrClient emr = EmrClient.builder()
+                .region(software.amazon.awssdk.regions.Region.US_EAST_1)
                 .build();
 
-        RunJobFlowRequest runFlowRequest = RunJobFlowRequest.builder()
-                .name("CollocationExtraction-" + language)
-                .instances(instances)
-                .steps(step1, step2) // Add more steps as needed
-                .releaseLabel("emr-5.36.0")
-                .logUri("s3://" + bucket + "/logs/")
-                .serviceRole("EMR_DefaultRole")
-                .jobFlowRole("EMR_EC2_DefaultRole")
-                .build();
-
-        RunJobFlowResponse response = emr.runJobFlow(runFlowRequest);
-        System.out.println("Launched job flow: " + response.jobFlowId());
-        emr.close();
-    }
-
-    private static StepConfig createStep(String name, String bucket, String mainClass,
-                                          String... args) {
+        // Single step that runs the full pipeline
         HadoopJarStepConfig jarStep = HadoopJarStepConfig.builder()
-                .jar("s3://" + bucket + "/jars/collocation.jar")
-                .mainClass(mainClass)
-                .args(args)
+                .jar(jarPath)
+                .mainClass("org.example.CollocationExtraction")
+                .args("run", unigramInput, bigramInput, outputPath, language, "html")
                 .build();
 
-        return StepConfig.builder()
-                .name(name)
+        StepConfig step = StepConfig.builder()
+                .name("CollocationExtraction-Full-Pipeline")
                 .hadoopJarStep(jarStep)
                 .actionOnFailure("TERMINATE_JOB_FLOW")
                 .build();
+
+        // Cluster configuration
+        JobFlowInstancesConfig instances = JobFlowInstancesConfig.builder()
+                .instanceCount(3)  // 1 master + 2 workers
+                .masterInstanceType("m5.xlarge")
+                .slaveInstanceType("m5.xlarge")
+                .keepJobFlowAliveWhenNoSteps(false)  // Auto-terminate when done
+                .build();
+
+        RunJobFlowRequest runFlowRequest = RunJobFlowRequest.builder()
+                .name("CollocationExtraction-" + language + "-" + System.currentTimeMillis())
+                .instances(instances)
+                .steps(step)
+                .releaseLabel("emr-6.15.0")
+                .applications(Application.builder().name("Hadoop").build())
+                .logUri(logPath)
+                .serviceRole("EMR_DefaultRole")
+                .jobFlowRole("EMR_EC2_DefaultRole")
+                .visibleToAllUsers(true)
+                .build();
+
+        System.out.println("\nCreating EMR cluster...");
+        RunJobFlowResponse response = emr.runJobFlow(runFlowRequest);
+        String clusterId = response.jobFlowId();
+        System.out.println("Cluster launched: " + clusterId);
+        System.out.println("\nMonitor at: https://console.aws.amazon.com/emr/home?region=us-east-1#/clusterDetails/" + clusterId);
+        System.out.println("Logs at: " + logPath);
+        System.out.println("Output will be at: " + outputPath);
+
+        emr.close();
+    }
+
+    /**
+     * Upload the JAR file to S3.
+     */
+    private static void uploadJarToS3(String bucket) throws Exception {
+        software.amazon.awssdk.services.s3.S3Client s3 = software.amazon.awssdk.services.s3.S3Client.builder()
+                .region(software.amazon.awssdk.regions.Region.US_EAST_1)
+                .build();
+
+        java.io.File jarFile = new java.io.File("target/AmazonEMR-1.0-SNAPSHOT.jar");
+        if (!jarFile.exists()) {
+            // Try current directory
+            jarFile = new java.io.File("AmazonEMR-1.0-SNAPSHOT.jar");
+        }
+        if (!jarFile.exists()) {
+            throw new RuntimeException("JAR file not found! Run 'mvn package' first.");
+        }
+
+        String key = "jars/AmazonEMR-1.0-SNAPSHOT.jar";
+        System.out.println("Uploading " + jarFile.getAbsolutePath() + " to s3://" + bucket + "/" + key);
+
+        s3.putObject(
+            software.amazon.awssdk.services.s3.model.PutObjectRequest.builder()
+                .bucket(bucket)
+                .key(key)
+                .build(),
+            jarFile.toPath()
+        );
+
+        System.out.println("Upload complete.");
+        s3.close();
     }
 }
