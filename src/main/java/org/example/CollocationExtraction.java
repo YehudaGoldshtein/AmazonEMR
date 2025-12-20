@@ -49,7 +49,9 @@ public class CollocationExtraction {
             System.err.println("  run <unigramInput> <bigramInput> <outputBase> [language] [format]");
             System.err.println("    - For EMR execution with SequenceFile input (S3 n-grams)");
             System.err.println("  emr <bucket> <language>");
-            System.err.println("    - Launch EMR job flow");
+            System.err.println("    - Launch EMR with Google N-grams dataset");
+            System.err.println("  emr <bucket> <1gramPath> <2gramPath> <language>");
+            System.err.println("    - Launch EMR with custom input paths (for testing)");
             System.exit(1);
         }
 
@@ -80,7 +82,29 @@ public class CollocationExtraction {
             System.exit(ok ? 0 : 1);
 
         } else if ("emr".equalsIgnoreCase(mode)) {
-            runEmrJob(args[1], args.length > 2 ? args[2] : "en");
+            if (args.length < 2) {
+                System.err.println("Usage:");
+                System.err.println("  emr <bucket> <language>                         # Google N-grams");
+                System.err.println("  emr <bucket> <1gramPath> <2gramPath> <language> # Custom input");
+                System.exit(1);
+            }
+            if (args.length >= 5) {
+                // Custom paths: emr <bucket> <1gram> <2gram> <language>
+                runEmrJob(args[1], args[2], args[3], args[4]);
+            } else {
+                // Google N-grams: emr <bucket> <language>
+                String bucket = args[1];
+                String language = args.length > 2 ? args[2] : "en";
+                String unigramPath, bigramPath;
+                if ("he".equals(language)) {
+                    unigramPath = "s3://datasets.elasticmapreduce/ngrams/books/20090715/heb-all/1gram/";
+                    bigramPath = "s3://datasets.elasticmapreduce/ngrams/books/20090715/heb-all/2gram/";
+                } else {
+                    unigramPath = "s3://datasets.elasticmapreduce/ngrams/books/20090715/eng-gb-all/1gram/";
+                    bigramPath = "s3://datasets.elasticmapreduce/ngrams/books/20090715/eng-gb-all/2gram/";
+                }
+                runEmrJob(bucket, unigramPath, bigramPath, language);
+            }
         } else {
             System.err.println("Unknown mode: " + mode + " (use 'local', 'run', or 'emr')");
             System.exit(1);
@@ -428,21 +452,14 @@ public class CollocationExtraction {
     }
 
     // === EMR Job Flow ===
-    public static void runEmrJob(String bucket, String language) throws Exception {
+    public static void runEmrJob(String bucket, String unigramInput, String bigramInput, String language) throws Exception {
         System.out.println("=== Launching EMR Collocation Extraction ===");
         System.out.println("Bucket: " + bucket);
         System.out.println("Language: " + language);
 
-        // Determine input paths based on language
-        String unigramInput, bigramInput;
-        if ("he".equals(language)) {
-            unigramInput = "s3://datasets.elasticmapreduce/ngrams/books/20090715/heb-all/1gram/";
-            bigramInput = "s3://datasets.elasticmapreduce/ngrams/books/20090715/heb-all/2gram/";
-        } else {
-            // Default to English (smaller eng-gb-all dataset)
-            unigramInput = "s3://datasets.elasticmapreduce/ngrams/books/20090715/eng-gb-all/1gram/";
-            bigramInput = "s3://datasets.elasticmapreduce/ngrams/books/20090715/eng-gb-all/2gram/";
-        }
+        // Detect if using Google N-grams (SequenceFile) or custom text files
+        boolean isGoogleNgrams = unigramInput.contains("datasets.elasticmapreduce");
+        String runMode = isGoogleNgrams ? "run" : "local";
 
         String outputPath = "s3://" + bucket + "/output";
         String jarPath = "s3://" + bucket + "/jars/AmazonEMR-1.0-SNAPSHOT.jar";
@@ -450,6 +467,7 @@ public class CollocationExtraction {
 
         System.out.println("Unigram input: " + unigramInput);
         System.out.println("Bigram input: " + bigramInput);
+        System.out.println("Input format: " + (isGoogleNgrams ? "SequenceFile (Google N-grams)" : "Text"));
         System.out.println("Output: " + outputPath);
         System.out.println("JAR: " + jarPath);
 
@@ -457,15 +475,22 @@ public class CollocationExtraction {
         System.out.println("\nUploading JAR to S3...");
         uploadJarToS3(bucket);
 
+        // If using custom test files from our bucket, upload them first
+        if (!isGoogleNgrams && unigramInput.contains(bucket)) {
+            System.out.println("\nUploading test files to S3...");
+            uploadTestFilesToS3(bucket);
+        }
+
         EmrClient emr = EmrClient.builder()
                 .region(software.amazon.awssdk.regions.Region.US_EAST_1)
                 .build();
 
         // Single step that runs the full pipeline
+        // Use "run" for SequenceFile (Google N-grams), "local" for text files
         HadoopJarStepConfig jarStep = HadoopJarStepConfig.builder()
                 .jar(jarPath)
                 .mainClass("org.example.CollocationExtraction")
-                .args("run", unigramInput, bigramInput, outputPath, language, "html")
+                .args(runMode, unigramInput, bigramInput, outputPath, language, "html")
                 .build();
 
         StepConfig step = StepConfig.builder()
@@ -534,6 +559,45 @@ public class CollocationExtraction {
         );
 
         System.out.println("Upload complete.");
+        s3.close();
+    }
+
+    /**
+     * Upload test data files to S3.
+     */
+    private static void uploadTestFilesToS3(String bucket) throws Exception {
+        software.amazon.awssdk.services.s3.S3Client s3 = software.amazon.awssdk.services.s3.S3Client.builder()
+                .region(software.amazon.awssdk.regions.Region.US_EAST_1)
+                .build();
+
+        // Find test files
+        String[] testPaths = {
+            "testdata/unigrams.txt",
+            "testdata/bigrams.txt"
+        };
+        String[] s3Keys = {
+            "testdata/unigrams.txt",
+            "testdata/bigrams.txt"
+        };
+
+        for (int i = 0; i < testPaths.length; i++) {
+            java.io.File file = new java.io.File(testPaths[i]);
+            if (!file.exists()) {
+                System.out.println("Warning: Test file not found: " + testPaths[i]);
+                continue;
+            }
+
+            System.out.println("Uploading " + file.getName() + " to s3://" + bucket + "/" + s3Keys[i]);
+            s3.putObject(
+                software.amazon.awssdk.services.s3.model.PutObjectRequest.builder()
+                    .bucket(bucket)
+                    .key(s3Keys[i])
+                    .build(),
+                file.toPath()
+            );
+        }
+
+        System.out.println("Test files uploaded.");
         s3.close();
     }
 }
