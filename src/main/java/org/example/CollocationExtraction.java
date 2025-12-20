@@ -1,28 +1,403 @@
 package org.example;
 
 import org.apache.hadoop.conf.Configuration;
+import org.apache.hadoop.fs.FileSystem;
 import org.apache.hadoop.fs.Path;
+import org.apache.hadoop.io.LongWritable;
+import org.apache.hadoop.io.Text;
 import org.apache.hadoop.mapreduce.Job;
 import org.apache.hadoop.mapreduce.lib.input.FileInputFormat;
+import org.apache.hadoop.mapreduce.lib.input.MultipleInputs;
+import org.apache.hadoop.mapreduce.lib.input.SequenceFileInputFormat;
+import org.apache.hadoop.mapreduce.lib.input.TextInputFormat;
 import org.apache.hadoop.mapreduce.lib.output.FileOutputFormat;
+import org.apache.hadoop.mapreduce.lib.output.TextOutputFormat;
+import software.amazon.awssdk.services.emr.EmrClient;
+import software.amazon.awssdk.services.emr.model.*;
+
+import java.util.Arrays;
 
 public class CollocationExtraction {
 
-    public static void main(String[] args) throws Exception {
-        Configuration conf = new Configuration();
-        Job job = Job.getInstance(conf, "word count");
+    /**
+     * Get next available output directory with numbered suffix.
+     * If outputBase exists, tries outputBase_1, outputBase_2, etc.
+     */
+    private static String getNextAvailableOutputDir(String outputBase) {
+        java.io.File dir = new java.io.File(outputBase);
+        if (!dir.exists()) {
+            return outputBase;
+        }
 
-        job.setJarByClass(CollocationExtraction.class);
-//        job.setMapperClass(TokenizerMapper.class);
-//        job.setReducerClass(IntSumReducer.class);
-//
-//        job.setOutputKeyClass(Text.class);
-//        job.setOutputValueClass(IntWritable.class);
-
-        FileInputFormat.addInputPath(job, new Path(args[0]));
-        FileOutputFormat.setOutputPath(job, new Path(args[1]));
-
-        System.exit(job.waitForCompletion(true) ? 0 : 1);
+        int n = 1;
+        while (true) {
+            String candidate = outputBase + "_" + n;
+            if (!new java.io.File(candidate).exists()) {
+                System.out.println("Output directory exists. Using: " + candidate);
+                return candidate;
+            }
+            n++;
+        }
     }
 
+    public static void main(String[] args) throws Exception {
+        if (args.length < 1) {
+            System.err.println("Usage: CollocationExtraction <mode> [args...]");
+            System.err.println("Modes:");
+            System.err.println("  local <unigramInput> <bigramInput> <outputBase> [language]");
+            System.err.println("  emr <bucket> <language>");
+            System.exit(1);
+        }
+
+        String mode = args[0];
+
+        if ("local".equalsIgnoreCase(mode)) {
+            if (args.length < 4) {
+                System.err.println("Usage: local <unigramInput> <bigramInput> <outputBase> [language]");
+                System.exit(1);
+            }
+            String unigramInput = args[1];
+            String bigramInput = args[2];
+            String outputBase = args[3];
+            String language = args.length > 4 ? args[4] : "en";
+
+            // Create numbered output directory if base already exists
+            outputBase = getNextAvailableOutputDir(outputBase);
+            boolean ok = runLocalPipeline(unigramInput, bigramInput, outputBase, language);
+            System.exit(ok ? 0 : 1);
+
+        } else if ("emr".equalsIgnoreCase(mode)) {
+            runEmrJob(args[1], args.length > 2 ? args[2] : "en");
+        } else {
+            System.err.println("Unknown mode: " + mode + " (use 'local' or 'emr')");
+            System.exit(1);
+        }
+    }
+
+    /**
+     * Run the complete pipeline locally.
+     *
+     * Pipeline:
+     * 1. Count unigrams (with N)
+     * 2. Count bigrams
+     * 3. Join bigrams with c1
+     * 4. Join with c2
+     * 5. Calculate LLR
+     * 6. Select Top-100
+     */
+    public static boolean runLocalPipeline(String unigramInput, String bigramInput,
+                                           String outputBase, String language) throws Exception {
+        System.out.println("=== Collocation Extraction Pipeline ===");
+        System.out.println("Unigram input: " + unigramInput);
+        System.out.println("Bigram input: " + bigramInput);
+        System.out.println("Output base: " + outputBase);
+        System.out.println("Language: " + language);
+        System.out.println("Started at: " + java.time.LocalDateTime.now());
+
+        // Workaround for Windows - set dummy HADOOP_HOME if not set
+        String hadoopHome = System.getenv("HADOOP_HOME");
+        if (hadoopHome == null || hadoopHome.isEmpty()) {
+            String tempDir = System.getProperty("java.io.tmpdir") + "/hadoop";
+            new java.io.File(tempDir + "/bin").mkdirs();
+            System.setProperty("hadoop.home.dir", tempDir);
+        }
+
+        Configuration baseConf = new Configuration();
+        baseConf.set("language", language);
+        // Force local mode - these must be set before Job creation
+        baseConf.set("mapreduce.framework.name", "local");
+        baseConf.set("mapreduce.jobtracker.address", "local");
+        baseConf.set("fs.defaultFS", "file:///");
+        baseConf.set("mapreduce.cluster.local.dir",
+            System.getProperty("java.io.tmpdir") + "/hadoop-local");
+        // Disable speculative execution for local mode
+        baseConf.setBoolean("mapreduce.map.speculative", false);
+        baseConf.setBoolean("mapreduce.reduce.speculative", false);
+        // Disable native IO on Windows
+        baseConf.setBoolean("io.native.lib.available", false);
+
+        // Output paths
+        String unigramOutput = outputBase + "/step1-unigrams";
+        String bigramOutput = outputBase + "/step2-bigrams";
+        String join1Output = outputBase + "/step3-join-c1";
+        String join2Output = outputBase + "/step4-join-c2";
+        String llrOutput = outputBase + "/step5-llr";
+        String topkOutput = outputBase + "/step6-topk";
+
+        // Clean output directories
+        FileSystem fs = FileSystem.getLocal(baseConf);
+        for (String path : Arrays.asList(unigramOutput, bigramOutput, join1Output,
+                                          join2Output, llrOutput, topkOutput)) {
+            fs.delete(new Path(path), true);
+        }
+
+        // === Step 1: Count Unigrams ===
+        System.out.println("\n--- Step 1: Counting Unigrams ---");
+        if (!runUnigramCountJob(baseConf, unigramInput, unigramOutput)) {
+            System.err.println("Step 1 failed!");
+            return false;
+        }
+
+        // === Step 2: Count Bigrams ===
+        System.out.println("\n--- Step 2: Counting Bigrams ---");
+        if (!runBigramCountJob(baseConf, bigramInput, bigramOutput)) {
+            System.err.println("Step 2 failed!");
+            return false;
+        }
+
+        // === Step 3: Join with c1 ===
+        System.out.println("\n--- Step 3: Joining with c1 (count of w1) ---");
+        if (!runJoinByW1Job(baseConf, unigramOutput, bigramOutput, join1Output)) {
+            System.err.println("Step 3 failed!");
+            return false;
+        }
+
+        // === Step 4: Join with c2 ===
+        System.out.println("\n--- Step 4: Joining with c2 (count of w2) ---");
+        if (!runJoinByW2Job(baseConf, unigramOutput, join1Output, join2Output)) {
+            System.err.println("Step 4 failed!");
+            return false;
+        }
+
+        // === Step 5: Calculate LLR ===
+        System.out.println("\n--- Step 5: Calculating LLR ---");
+        if (!runLLRJob(baseConf, unigramOutput, join2Output, llrOutput)) {
+            System.err.println("Step 5 failed!");
+            return false;
+        }
+
+        // === Step 6: Top-100 ===
+        System.out.println("\n--- Step 6: Selecting Top-100 per Decade ---");
+        if (!runTopKJob(baseConf, llrOutput, topkOutput)) {
+            System.err.println("Step 6 failed!");
+            return false;
+        }
+
+        System.out.println("\n=== Pipeline Complete ===");
+        System.out.println("Final output: " + topkOutput);
+        System.out.println("Finished at: " + java.time.LocalDateTime.now());
+        return true;
+    }
+
+    // === Step 1: Unigram Count Job ===
+    private static boolean runUnigramCountJob(Configuration baseConf,
+                                               String input, String output) throws Exception {
+        Configuration conf = new Configuration(baseConf);
+        Job job = Job.getInstance(conf, "step1-unigram-count");
+        job.setJarByClass(CollocationExtraction.class);
+
+        job.setInputFormatClass(TextInputFormat.class);
+        job.setMapperClass(UnigramCountMapper.class);
+        job.setCombinerClass(SumReducer.class);
+        job.setReducerClass(SumReducer.class);
+
+        job.setMapOutputKeyClass(Text.class);
+        job.setMapOutputValueClass(LongWritable.class);
+        job.setOutputKeyClass(Text.class);
+        job.setOutputValueClass(LongWritable.class);
+
+        FileInputFormat.addInputPath(job, new Path(input));
+        FileOutputFormat.setOutputPath(job, new Path(output));
+
+        return job.waitForCompletion(true);
+    }
+
+    // === Step 2: Bigram Count Job ===
+    private static boolean runBigramCountJob(Configuration baseConf,
+                                              String input, String output) throws Exception {
+        Configuration conf = new Configuration(baseConf);
+        Job job = Job.getInstance(conf, "step2-bigram-count");
+        job.setJarByClass(CollocationExtraction.class);
+
+        job.setInputFormatClass(TextInputFormat.class);
+        job.setMapperClass(BigramCountMapper.class);
+        job.setCombinerClass(SumReducer.class);
+        job.setReducerClass(SumReducer.class);
+
+        job.setMapOutputKeyClass(Text.class);
+        job.setMapOutputValueClass(LongWritable.class);
+        job.setOutputKeyClass(Text.class);
+        job.setOutputValueClass(LongWritable.class);
+
+        FileInputFormat.addInputPath(job, new Path(input));
+        FileOutputFormat.setOutputPath(job, new Path(output));
+
+        return job.waitForCompletion(true);
+    }
+
+    // === Step 3: Join by W1 ===
+    private static boolean runJoinByW1Job(Configuration baseConf,
+                                           String unigramOutput, String bigramOutput,
+                                           String output) throws Exception {
+        Configuration conf = new Configuration(baseConf);
+        Job job = Job.getInstance(conf, "step3-join-c1");
+        job.setJarByClass(CollocationExtraction.class);
+
+        // Multiple inputs: unigram output + bigram output
+        MultipleInputs.addInputPath(job, new Path(unigramOutput),
+                                    TextInputFormat.class, JoinByW1Mapper.class);
+        MultipleInputs.addInputPath(job, new Path(bigramOutput),
+                                    TextInputFormat.class, JoinByW1Mapper.class);
+
+        job.setReducerClass(JoinByW1Reducer.class);
+
+        // Secondary sort configuration
+        job.setMapOutputKeyClass(JoinKey.class);
+        job.setMapOutputValueClass(Text.class);
+        job.setPartitionerClass(JoinPartitioner.class);
+        job.setGroupingComparatorClass(JoinGroupingComparator.class);
+
+        job.setOutputKeyClass(Text.class);
+        job.setOutputValueClass(Text.class);
+
+        FileOutputFormat.setOutputPath(job, new Path(output));
+
+        return job.waitForCompletion(true);
+    }
+
+    // === Step 4: Join by W2 ===
+    private static boolean runJoinByW2Job(Configuration baseConf,
+                                           String unigramOutput, String join1Output,
+                                           String output) throws Exception {
+        Configuration conf = new Configuration(baseConf);
+        Job job = Job.getInstance(conf, "step4-join-c2");
+        job.setJarByClass(CollocationExtraction.class);
+
+        // Multiple inputs: unigram output + join1 output
+        MultipleInputs.addInputPath(job, new Path(unigramOutput),
+                                    TextInputFormat.class, JoinByW2Mapper.class);
+        MultipleInputs.addInputPath(job, new Path(join1Output),
+                                    TextInputFormat.class, JoinByW2Mapper.class);
+
+        job.setReducerClass(JoinByW2Reducer.class);
+
+        // Secondary sort configuration
+        job.setMapOutputKeyClass(JoinKey.class);
+        job.setMapOutputValueClass(Text.class);
+        job.setPartitionerClass(JoinPartitioner.class);
+        job.setGroupingComparatorClass(JoinGroupingComparator.class);
+
+        job.setOutputKeyClass(Text.class);
+        job.setOutputValueClass(Text.class);
+
+        FileOutputFormat.setOutputPath(job, new Path(output));
+
+        return job.waitForCompletion(true);
+    }
+
+    // === Step 5: Calculate LLR ===
+    private static boolean runLLRJob(Configuration baseConf,
+                                      String unigramOutput, String join2Output,
+                                      String output) throws Exception {
+        Configuration conf = new Configuration(baseConf);
+        Job job = Job.getInstance(conf, "step5-llr");
+        job.setJarByClass(CollocationExtraction.class);
+
+        // Multiple inputs: unigram output (for N) + join2 output
+        MultipleInputs.addInputPath(job, new Path(unigramOutput),
+                                    TextInputFormat.class, LLRMapper.class);
+        MultipleInputs.addInputPath(job, new Path(join2Output),
+                                    TextInputFormat.class, LLRMapper.class);
+
+        job.setReducerClass(LLRReducer.class);
+
+        // Secondary sort configuration for decade
+        job.setMapOutputKeyClass(DecadeKey.class);
+        job.setMapOutputValueClass(Text.class);
+        job.setPartitionerClass(DecadePartitioner.class);
+        job.setGroupingComparatorClass(DecadeGroupingComparator.class);
+
+        job.setOutputKeyClass(Text.class);
+        job.setOutputValueClass(Text.class);
+
+        FileOutputFormat.setOutputPath(job, new Path(output));
+
+        return job.waitForCompletion(true);
+    }
+
+    // === Step 6: Top-K Selection ===
+    private static boolean runTopKJob(Configuration baseConf,
+                                       String llrOutput, String output) throws Exception {
+        Configuration conf = new Configuration(baseConf);
+        conf.setInt("topk", 100);
+
+        Job job = Job.getInstance(conf, "step6-topk");
+        job.setJarByClass(CollocationExtraction.class);
+
+        job.setInputFormatClass(TextInputFormat.class);
+        job.setMapperClass(TopKMapper.class);
+        job.setReducerClass(TopKReducer.class);
+
+        // Secondary sort configuration
+        job.setMapOutputKeyClass(TopKKey.class);
+        job.setMapOutputValueClass(Text.class);
+        job.setPartitionerClass(TopKPartitioner.class);
+        job.setGroupingComparatorClass(TopKGroupingComparator.class);
+
+        job.setOutputKeyClass(Text.class);
+        job.setOutputValueClass(Text.class);
+
+        FileInputFormat.addInputPath(job, new Path(llrOutput));
+        FileOutputFormat.setOutputPath(job, new Path(output));
+
+        return job.waitForCompletion(true);
+    }
+
+    // === EMR Job Flow ===
+    public static void runEmrJob(String bucket, String language) throws Exception {
+        System.out.println("Launching EMR job flow...");
+
+        EmrClient emr = EmrClient.create();
+
+        // Define all 6 steps
+        StepConfig step1 = createStep("Step1-UnigramCount", bucket,
+            "org.example.CollocationExtraction",
+            "step1", "s3://" + bucket + "/input/1gram", "s3://" + bucket + "/output/step1", language);
+
+        StepConfig step2 = createStep("Step2-BigramCount", bucket,
+            "org.example.CollocationExtraction",
+            "step2", "s3://" + bucket + "/input/2gram", "s3://" + bucket + "/output/step2", language);
+
+        // For a real EMR job, you'd need separate main classes for each step
+        // or pass step identifiers. This is simplified.
+
+        JobFlowInstancesConfig instances = JobFlowInstancesConfig.builder()
+                .instanceCount(3)
+                .masterInstanceType("m4.large")
+                .slaveInstanceType("m4.large")
+                .hadoopVersion("2.6.0")
+                .ec2KeyName("your-key")
+                .keepJobFlowAliveWhenNoSteps(false)
+                .placement(PlacementType.builder().availabilityZone("us-east-1a").build())
+                .build();
+
+        RunJobFlowRequest runFlowRequest = RunJobFlowRequest.builder()
+                .name("CollocationExtraction-" + language)
+                .instances(instances)
+                .steps(step1, step2) // Add more steps as needed
+                .releaseLabel("emr-5.36.0")
+                .logUri("s3://" + bucket + "/logs/")
+                .serviceRole("EMR_DefaultRole")
+                .jobFlowRole("EMR_EC2_DefaultRole")
+                .build();
+
+        RunJobFlowResponse response = emr.runJobFlow(runFlowRequest);
+        System.out.println("Launched job flow: " + response.jobFlowId());
+        emr.close();
+    }
+
+    private static StepConfig createStep(String name, String bucket, String mainClass,
+                                          String... args) {
+        HadoopJarStepConfig jarStep = HadoopJarStepConfig.builder()
+                .jar("s3://" + bucket + "/jars/collocation.jar")
+                .mainClass(mainClass)
+                .args(args)
+                .build();
+
+        return StepConfig.builder()
+                .name(name)
+                .hadoopJarStep(jarStep)
+                .actionOnFailure("TERMINATE_JOB_FLOW")
+                .build();
+    }
 }
