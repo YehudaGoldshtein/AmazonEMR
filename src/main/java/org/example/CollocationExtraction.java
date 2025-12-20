@@ -44,16 +44,20 @@ public class CollocationExtraction {
         if (args.length < 1) {
             System.err.println("Usage: CollocationExtraction <mode> [args...]");
             System.err.println("Modes:");
-            System.err.println("  local <unigramInput> <bigramInput> <outputBase> [language]");
+            System.err.println("  local <unigramInput> <bigramInput> <outputBase> [language] [format]");
+            System.err.println("    - For local testing with plain text files");
+            System.err.println("  run <unigramInput> <bigramInput> <outputBase> [language] [format]");
+            System.err.println("    - For EMR execution with SequenceFile input (S3 n-grams)");
             System.err.println("  emr <bucket> <language>");
+            System.err.println("    - Launch EMR job flow");
             System.exit(1);
         }
 
         String mode = args[0];
 
-        if ("local".equalsIgnoreCase(mode)) {
+        if ("local".equalsIgnoreCase(mode) || "run".equalsIgnoreCase(mode)) {
             if (args.length < 4) {
-                System.err.println("Usage: local <unigramInput> <bigramInput> <outputBase> [language] [format]");
+                System.err.println("Usage: " + mode + " <unigramInput> <bigramInput> <outputBase> [language] [format]");
                 System.err.println("  format: text (default) or html");
                 System.exit(1);
             }
@@ -63,21 +67,28 @@ public class CollocationExtraction {
             String language = args.length > 4 ? args[4] : "en";
             String format = args.length > 5 ? args[5] : "text";
 
-            // Create numbered output directory if base already exists
-            outputBase = getNextAvailableOutputDir(outputBase);
-            boolean ok = runLocalPipeline(unigramInput, bigramInput, outputBase, language, format);
+            // "run" mode uses SequenceFileInputFormat (for S3 n-grams)
+            // "local" mode uses TextInputFormat (for local text files)
+            boolean useSequenceFile = "run".equalsIgnoreCase(mode);
+
+            // Only try numbered directories for local mode
+            if (!useSequenceFile) {
+                outputBase = getNextAvailableOutputDir(outputBase);
+            }
+
+            boolean ok = runPipeline(unigramInput, bigramInput, outputBase, language, format, useSequenceFile);
             System.exit(ok ? 0 : 1);
 
         } else if ("emr".equalsIgnoreCase(mode)) {
             runEmrJob(args[1], args.length > 2 ? args[2] : "en");
         } else {
-            System.err.println("Unknown mode: " + mode + " (use 'local' or 'emr')");
+            System.err.println("Unknown mode: " + mode + " (use 'local', 'run', or 'emr')");
             System.exit(1);
         }
     }
 
     /**
-     * Run the complete pipeline locally.
+     * Run the complete pipeline.
      *
      * Pipeline:
      * 1. Count unigrams (with N)
@@ -88,38 +99,42 @@ public class CollocationExtraction {
      * 6. Select Top-100
      *
      * @param format "text" or "html"
+     * @param useSequenceFile true for S3 SequenceFile input, false for local text files
      */
-    public static boolean runLocalPipeline(String unigramInput, String bigramInput,
-                                           String outputBase, String language,
-                                           String format) throws Exception {
+    public static boolean runPipeline(String unigramInput, String bigramInput,
+                                      String outputBase, String language,
+                                      String format, boolean useSequenceFile) throws Exception {
         System.out.println("=== Collocation Extraction Pipeline ===");
         System.out.println("Unigram input: " + unigramInput);
         System.out.println("Bigram input: " + bigramInput);
         System.out.println("Output base: " + outputBase);
         System.out.println("Language: " + language);
+        System.out.println("Input format: " + (useSequenceFile ? "SequenceFile (S3)" : "Text (local)"));
         System.out.println("Started at: " + java.time.LocalDateTime.now());
-
-        // Workaround for Windows - set dummy HADOOP_HOME if not set
-        String hadoopHome = System.getenv("HADOOP_HOME");
-        if (hadoopHome == null || hadoopHome.isEmpty()) {
-            String tempDir = System.getProperty("java.io.tmpdir") + "/hadoop";
-            new java.io.File(tempDir + "/bin").mkdirs();
-            System.setProperty("hadoop.home.dir", tempDir);
-        }
 
         Configuration baseConf = new Configuration();
         baseConf.set("language", language);
-        // Force local mode - these must be set before Job creation
-        baseConf.set("mapreduce.framework.name", "local");
-        baseConf.set("mapreduce.jobtracker.address", "local");
-        baseConf.set("fs.defaultFS", "file:///");
-        baseConf.set("mapreduce.cluster.local.dir",
-            System.getProperty("java.io.tmpdir") + "/hadoop-local");
-        // Disable speculative execution for local mode
-        baseConf.setBoolean("mapreduce.map.speculative", false);
-        baseConf.setBoolean("mapreduce.reduce.speculative", false);
-        // Disable native IO on Windows
-        baseConf.setBoolean("io.native.lib.available", false);
+
+        if (!useSequenceFile) {
+            // Local mode configuration
+            // Workaround for Windows - set dummy HADOOP_HOME if not set
+            String hadoopHome = System.getenv("HADOOP_HOME");
+            if (hadoopHome == null || hadoopHome.isEmpty()) {
+                String tempDir = System.getProperty("java.io.tmpdir") + "/hadoop";
+                new java.io.File(tempDir + "/bin").mkdirs();
+                System.setProperty("hadoop.home.dir", tempDir);
+            }
+
+            baseConf.set("mapreduce.framework.name", "local");
+            baseConf.set("mapreduce.jobtracker.address", "local");
+            baseConf.set("fs.defaultFS", "file:///");
+            baseConf.set("mapreduce.cluster.local.dir",
+                System.getProperty("java.io.tmpdir") + "/hadoop-local");
+            baseConf.setBoolean("mapreduce.map.speculative", false);
+            baseConf.setBoolean("mapreduce.reduce.speculative", false);
+            baseConf.setBoolean("io.native.lib.available", false);
+        }
+        // For EMR/run mode, use default Hadoop configuration from cluster
 
         // Output paths
         String unigramOutput = outputBase + "/step1-unigrams";
@@ -138,14 +153,14 @@ public class CollocationExtraction {
 
         // === Step 1: Count Unigrams ===
         System.out.println("\n--- Step 1: Counting Unigrams ---");
-        if (!runUnigramCountJob(baseConf, unigramInput, unigramOutput)) {
+        if (!runUnigramCountJob(baseConf, unigramInput, unigramOutput, useSequenceFile)) {
             System.err.println("Step 1 failed!");
             return false;
         }
 
         // === Step 2: Count Bigrams ===
         System.out.println("\n--- Step 2: Counting Bigrams ---");
-        if (!runBigramCountJob(baseConf, bigramInput, bigramOutput)) {
+        if (!runBigramCountJob(baseConf, bigramInput, bigramOutput, useSequenceFile)) {
             System.err.println("Step 2 failed!");
             return false;
         }
@@ -234,12 +249,19 @@ public class CollocationExtraction {
 
     // === Step 1: Unigram Count Job ===
     private static boolean runUnigramCountJob(Configuration baseConf,
-                                               String input, String output) throws Exception {
+                                               String input, String output,
+                                               boolean useSequenceFile) throws Exception {
         Configuration conf = new Configuration(baseConf);
         Job job = Job.getInstance(conf, "step1-unigram-count");
         job.setJarByClass(CollocationExtraction.class);
 
-        job.setInputFormatClass(TextInputFormat.class);
+        // Use SequenceFileInputFormat for S3 n-grams, TextInputFormat for local files
+        if (useSequenceFile) {
+            job.setInputFormatClass(SequenceFileInputFormat.class);
+        } else {
+            job.setInputFormatClass(TextInputFormat.class);
+        }
+
         job.setMapperClass(UnigramCountMapper.class);
         job.setCombinerClass(SumReducer.class);
         job.setReducerClass(SumReducer.class);
@@ -257,12 +279,19 @@ public class CollocationExtraction {
 
     // === Step 2: Bigram Count Job ===
     private static boolean runBigramCountJob(Configuration baseConf,
-                                              String input, String output) throws Exception {
+                                              String input, String output,
+                                              boolean useSequenceFile) throws Exception {
         Configuration conf = new Configuration(baseConf);
         Job job = Job.getInstance(conf, "step2-bigram-count");
         job.setJarByClass(CollocationExtraction.class);
 
-        job.setInputFormatClass(TextInputFormat.class);
+        // Use SequenceFileInputFormat for S3 n-grams, TextInputFormat for local files
+        if (useSequenceFile) {
+            job.setInputFormatClass(SequenceFileInputFormat.class);
+        } else {
+            job.setInputFormatClass(TextInputFormat.class);
+        }
+
         job.setMapperClass(BigramCountMapper.class);
         job.setCombinerClass(SumReducer.class);
         job.setReducerClass(SumReducer.class);
