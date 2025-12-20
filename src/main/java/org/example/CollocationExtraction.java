@@ -53,17 +53,19 @@ public class CollocationExtraction {
 
         if ("local".equalsIgnoreCase(mode)) {
             if (args.length < 4) {
-                System.err.println("Usage: local <unigramInput> <bigramInput> <outputBase> [language]");
+                System.err.println("Usage: local <unigramInput> <bigramInput> <outputBase> [language] [format]");
+                System.err.println("  format: text (default) or html");
                 System.exit(1);
             }
             String unigramInput = args[1];
             String bigramInput = args[2];
             String outputBase = args[3];
             String language = args.length > 4 ? args[4] : "en";
+            String format = args.length > 5 ? args[5] : "text";
 
             // Create numbered output directory if base already exists
             outputBase = getNextAvailableOutputDir(outputBase);
-            boolean ok = runLocalPipeline(unigramInput, bigramInput, outputBase, language);
+            boolean ok = runLocalPipeline(unigramInput, bigramInput, outputBase, language, format);
             System.exit(ok ? 0 : 1);
 
         } else if ("emr".equalsIgnoreCase(mode)) {
@@ -84,9 +86,12 @@ public class CollocationExtraction {
      * 4. Join with c2
      * 5. Calculate LLR
      * 6. Select Top-100
+     *
+     * @param format "text" or "html"
      */
     public static boolean runLocalPipeline(String unigramInput, String bigramInput,
-                                           String outputBase, String language) throws Exception {
+                                           String outputBase, String language,
+                                           String format) throws Exception {
         System.out.println("=== Collocation Extraction Pipeline ===");
         System.out.println("Unigram input: " + unigramInput);
         System.out.println("Bigram input: " + bigramInput);
@@ -168,15 +173,63 @@ public class CollocationExtraction {
 
         // === Step 6: Top-100 ===
         System.out.println("\n--- Step 6: Selecting Top-100 per Decade ---");
-        if (!runTopKJob(baseConf, llrOutput, topkOutput)) {
+        if (!runTopKJob(baseConf, llrOutput, topkOutput, format)) {
             System.err.println("Step 6 failed!");
             return false;
+        }
+
+        // If HTML format, create a proper HTML file
+        if ("html".equals(format)) {
+            createHtmlFile(topkOutput, language);
         }
 
         System.out.println("\n=== Pipeline Complete ===");
         System.out.println("Final output: " + topkOutput);
         System.out.println("Finished at: " + java.time.LocalDateTime.now());
         return true;
+    }
+
+    /**
+     * Wraps the MapReduce HTML output in a proper HTML document.
+     */
+    private static void createHtmlFile(String topkOutput, String language) {
+        try {
+            java.io.File outputDir = new java.io.File(topkOutput);
+            java.io.File partFile = new java.io.File(outputDir, "part-r-00000");
+            java.io.File htmlFile = new java.io.File(outputDir, "collocations.html");
+
+            if (!partFile.exists()) return;
+
+            String content = new String(java.nio.file.Files.readAllBytes(partFile.toPath()));
+
+            String langName = "en".equals(language) ? "English" : "Hebrew";
+            String direction = "he".equals(language) ? " dir=\"rtl\"" : "";
+
+            String html = "<!DOCTYPE html>\n" +
+                "<html" + direction + ">\n" +
+                "<head>\n" +
+                "  <meta charset=\"UTF-8\">\n" +
+                "  <title>Top Collocations - " + langName + "</title>\n" +
+                "  <style>\n" +
+                "    body { font-family: Arial, sans-serif; margin: 40px; }\n" +
+                "    h1 { color: #333; }\n" +
+                "    h2 { color: #4CAF50; margin-top: 30px; }\n" +
+                "    table { margin: 10px 0; min-width: 500px; }\n" +
+                "    th, td { text-align: left; padding: 8px; }\n" +
+                "    tr:hover { background-color: #ddd; }\n" +
+                "  </style>\n" +
+                "</head>\n" +
+                "<body>\n" +
+                "<h1>Top-100 Collocations per Decade (" + langName + ")</h1>\n" +
+                "<p>Extracted using Log-Likelihood Ratio (LLR)</p>\n" +
+                content.replace("\t", "") +
+                "\n</body>\n</html>";
+
+            java.nio.file.Files.write(htmlFile.toPath(), html.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            System.out.println("HTML file created: " + htmlFile.getAbsolutePath());
+        } catch (Exception e) {
+            System.err.println("Warning: Could not create HTML file: " + e.getMessage());
+        }
     }
 
     // === Step 1: Unigram Count Job ===
@@ -317,9 +370,11 @@ public class CollocationExtraction {
 
     // === Step 6: Top-K Selection ===
     private static boolean runTopKJob(Configuration baseConf,
-                                       String llrOutput, String output) throws Exception {
+                                       String llrOutput, String output,
+                                       String outputFormat) throws Exception {
         Configuration conf = new Configuration(baseConf);
         conf.setInt("topk", 100);
+        conf.set("output.format", outputFormat);
 
         Job job = Job.getInstance(conf, "step6-topk");
         job.setJarByClass(CollocationExtraction.class);
